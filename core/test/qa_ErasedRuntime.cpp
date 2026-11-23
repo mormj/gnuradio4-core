@@ -285,7 +285,10 @@ inline StopGate& stopGate() {
 struct GatedStopSink : Block<GatedStopSink> {
     PortIn<float> in;
 
-    GR_MAKE_REFLECTABLE(GatedStopSink, in);
+    // Runtime's final refresh publishes this, after stop() has returned.
+    bool consumed_samples = false;
+
+    GR_MAKE_REFLECTABLE(GatedStopSink, in, consumed_samples);
 
     explicit GatedStopSink(property_map init = {}) : Block<GatedStopSink>(std::move(init)) {}
 
@@ -299,6 +302,7 @@ struct GatedStopSink : Block<GatedStopSink> {
 
     work::Status processBulk(InputSpanLike auto& inSpan) {
         const std::size_t n = inSpan.size();
+        consumed_samples = consumed_samples || n != 0UZ;
         {
             std::lock_guard guard(collectorMutex());
             counted()[std::string(this->name)] += n;
@@ -1140,9 +1144,15 @@ const boost::ut::suite<"background run"> backgroundRunTests = [] {
         expect(!runtime->stopFor(kTimeout)) << "a later call read the held stop as ended";
         expect(std::chrono::steady_clock::now() - beforeLaterCall < 5s) << "a later call waited for the held stop() past its own timeout";
         expect(!runtime->waitFor(0ns)) << "the run ended while its block was inside stop()";
+        expect(!sink->get("consumed_samples").value_or(pmt::Value(false)).value_or(false))
+            << "the runtime refreshed settings before its block's stop() returned";
+
 
         openStopGate();
         expect(runtime->stopFor(10s)) << "the run did not end once the block's stop() returned";
+        expect(sink->get("consumed_samples").value_or(pmt::Value(false)).value_or(false))
+            << "the runtime did not retain the final settings";
+
         expect(eq(awaitHeldStops(1UZ), 1UZ)) << "the block's stop() ran more than once";
         expect(runtime->state() == Runtime::State::Stopped);
         expect(runtime->result().has_value()) << "a stopped run is a successful run";

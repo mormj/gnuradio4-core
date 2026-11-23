@@ -188,8 +188,8 @@ struct Runtime::Impl {
 
     [[nodiscard]] bool runInProgress() const noexcept { return nRunsEnded != nRunsStarted; } // runMutex held
 
-    // Runs the graph to its end on the calling thread, then refreshes each block's settings from its members. A failed
-    // run returns the scheduler's error, and an exception the run throws becomes a RuntimeError.
+    // Runs the scheduler on the calling thread. A failed run returns the scheduler's error, and an exception
+    // the run throws becomes a RuntimeError.
     std::expected<void, RuntimeError> runToEnd(std::string_view where) {
         std::expected<void, RuntimeError> result;
         try {
@@ -203,20 +203,22 @@ struct Runtime::Impl {
         } catch (...) {
             result = std::unexpected(localError("the run threw an exception of unknown type", where));
         }
-        if (Graph* graph = schedulerBlock->graph(); graph != nullptr) {
-            gr::graph::forEachBlock<block::Category::All>(*graph, [](const std::shared_ptr<BlockModel>& block) { block->settings().updateActiveParameters(); });
-        }
-        drain();
         return result;
     }
 
-    // A run ends once its scheduler call has returned and a stop request made of it has returned. No block of the run
-    // is then still inside its stop() when the next run starts.
+    // The scheduler call can return while an external stop request is still in a block's stop() hook. Wait for
+    // that request before reflecting block members or making the terminal result visible.
     void endRun(std::expected<void, RuntimeError> result) {
         std::unique_lock lock(runMutex);
         ++nRunsReturned;
         runEnded.notify_all();
         runEnded.wait(lock, [this] { return !requestingStop; });
+        lock.unlock();
+        if (Graph* graph = schedulerBlock->graph(); graph != nullptr) {
+            gr::graph::forEachBlock<block::Category::All>(*graph, [](const std::shared_ptr<BlockModel>& block) { block->settings().updateActiveParameters(); });
+        }
+        drain();
+        lock.lock();
         lastResult = std::move(result);
         ++nRunsEnded;
         runEnded.notify_all();
@@ -229,7 +231,7 @@ struct Runtime::Impl {
         std::unique_lock    lock(runMutex);
         const std::uint64_t run   = nRunsStarted;
         const auto          ended = [this, run] { return nRunsEnded >= run; };
-        if (!ended() && stoppedRun != run) {
+        if (nRunsReturned < run && stoppedRun != run) {
             stoppedRun     = run;
             requestingStop = true;
             if (stopThread.joinable()) { // the thread of an earlier run's request, which does not take runMutex again
